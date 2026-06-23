@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# github-free-only-killswitch
+#
+# Audit and optionally remove GitHub-side features that can create metered usage/costs.
+#
+# This script DOES NOT delete repositories, branches, tags, commits, issues,
+# pull requests, source files, or local clones.
+#
+# It CAN optionally disable/delete GitHub-side cost objects:
+#   - GitHub Actions repo execution
+#   - Actions artifacts
+#   - Actions caches
+#   - Actions workflow run history/logs
+#   - Codespaces
+#   - GitHub Packages, only when explicitly unlocked
+#
+# GitHub Packages scopes:
+#   audit packages:  gh auth refresh -h github.com -s read:packages
+#   delete packages: gh auth refresh -h github.com -s read:packages,delete:packages
+
+set -u
+set -o pipefail
+
+OWNER=""
+MODE="audit"
+ASSUME_YES=0
+LIMIT=1000
+ALLOW_PACKAGE_DELETE=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  github-free-only-killswitch --owner USER_OR_ORG --audit
+  github-free-only-killswitch --owner USER_OR_ORG --apply
+  github-free-only-killswitch --owner USER_OR_ORG --apply --yes
+
+Options:
+  --owner NAME             GitHub user or organization owner to audit
+  --audit                  Audit only; no changes
+  --apply                  Interactive cleanup mode
+  --yes, -y                Auto-yes for normal cleanup prompts
+  --limit N                Max repositories to list, default 1000
+  --allow-package-delete   Unlock GitHub Packages deletion prompt
+  -h, --help               Show this help
+
+This script does not delete Git repositories, branches, tags, commits,
+issues, pull requests, source files, or local clones.
+
+GitHub Packages scopes:
+  Audit packages:
+    gh auth refresh -h github.com -s read:packages
+
+  Delete packages:
+    gh auth refresh -h github.com -s read:packages,delete:packages
+EOF
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing command: $1"; }
+
+confirm() {
+  local prompt="$1"
+  if [ "$MODE" != "apply" ]; then return 1; fi
+  if [ "$ASSUME_YES" -eq 1 ]; then return 0; fi
+  local ans
+  read -r -p "$prompt [y/N] " ans
+  case "$ans" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+confirm_manual() {
+  local prompt="$1"
+  if [ "$MODE" != "apply" ]; then return 1; fi
+  local ans
+  read -r -p "$prompt [y/N] " ans
+  case "$ans" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+human_bytes() {
+  python3 - "$1" <<'PY'
+import sys
+try:
+    n = int(sys.argv[1])
+except Exception:
+    n = 0
+units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+x = float(n)
+i = 0
+while x >= 1024 and i < len(units) - 1:
+    x /= 1024
+    i += 1
+print(f"{x:.2f} {units[i]}")
+PY
+}
+
+urlencode() {
+  python3 - "$1" <<'PY'
+import sys, urllib.parse
+print(urllib.parse.quote(sys.argv[1], safe=""))
+PY
+}
+
+safe_int() {
+  case "${1:-}" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --owner) OWNER="${2:-}"; shift 2 ;;
+    --audit) MODE="audit"; shift ;;
+    --apply) MODE="apply"; shift ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    --limit) LIMIT="${2:-1000}"; shift 2 ;;
+    --allow-package-delete) ALLOW_PACKAGE_DELETE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown argument: $1" ;;
+  esac
+done
+
+need_cmd gh
+need_cmd python3
+need_cmd base64
+
+gh auth status >/dev/null 2>&1 || die "Run first: gh auth login"
+
+if [ -z "$OWNER" ]; then
+  OWNER="$(gh api user --jq '.login' 2>/dev/null)" || die "Could not determine authenticated user"
+fi
+
+AUTH_USER="$(gh api user --jq '.login' 2>/dev/null || echo '')"
+OWNER_TYPE="$(gh api "users/$OWNER" --jq '.type' 2>/dev/null || echo 'Unknown')"
+
+mapfile -t REPOS < <(gh repo list "$OWNER" --limit "$LIMIT" --json nameWithOwner --jq '.[].nameWithOwner')
+[ "${#REPOS[@]}" -gt 0 ] || die "No repositories found for owner: $OWNER"
+
+TOTAL_ACTIONS_ENABLED=0
+TOTAL_WORKFLOWS=0
+TOTAL_RUNS=0
+TOTAL_ARTIFACTS=0
+TOTAL_ARTIFACT_BYTES=0
+TOTAL_CACHES=0
+TOTAL_CACHE_BYTES=0
+LFS_REPOS=()
+PACKAGE_ROWS=()
+PACKAGE_UNREADABLE=0
+
+package_endpoint() {
+  local ptype="$1"
+  if [ "$OWNER_TYPE" = "Organization" ]; then
+    echo "/orgs/$OWNER/packages?package_type=$ptype&per_page=100"
+  elif [ "$OWNER" = "$AUTH_USER" ]; then
+    echo "/user/packages?package_type=$ptype&per_page=100"
+  else
+    echo "/users/$OWNER/packages?package_type=$ptype&per_page=100"
+  fi
+}
+
+list_packages_for_type() {
+  local ptype="$1"
+  local endpoint out rc
+  endpoint="$(package_endpoint "$ptype")"
+  out="$(gh api "$endpoint" --paginate --jq '.[]? | select(type == "object" and has("package_type") and has("name")) | "\(.package_type)\t\(.name)\t\(.visibility // "unknown")\t\(.html_url // "")"' 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ] || printf '%s\n' "$out" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"403"|read:packages|Resource not accessible'; then
+    echo "__ERROR__ cannot list $ptype packages; missing read:packages scope or no permission"
+    return 0
+  fi
+  printf '%s\n' "$out" | sed '/^[[:space:]]*$/d'
+}
+
+echo
+echo "GitHub free-only audit"
+echo "Owner:       $OWNER"
+echo "Owner type:  $OWNER_TYPE"
+echo "Auth user:   $AUTH_USER"
+echo "Mode:        $MODE"
+echo "Repos:       ${#REPOS[@]}"
+echo
+
+echo "=== Repository audit ==="
+for repo in "${REPOS[@]}"; do
+  echo
+  echo "--- $repo ---"
+  actions_enabled="$(gh api "repos/$repo/actions/permissions" --jq '.enabled' 2>/dev/null || echo unknown)"
+  workflows="$(safe_int "$(gh api "repos/$repo/actions/workflows" --jq '.total_count' 2>/dev/null || echo 0)")"
+  runs="$(safe_int "$(gh run list -R "$repo" --limit 1000 --json databaseId --jq 'length' 2>/dev/null || echo 0)")"
+
+  [ "$actions_enabled" = "true" ] && TOTAL_ACTIONS_ENABLED=$((TOTAL_ACTIONS_ENABLED + 1))
+  TOTAL_WORKFLOWS=$((TOTAL_WORKFLOWS + workflows))
+  TOTAL_RUNS=$((TOTAL_RUNS + runs))
+
+  artifact_info="$(gh api "repos/$repo/actions/artifacts" --paginate --jq '.artifacts[]? | "\(.id)\t\(.size_in_bytes)"' 2>/dev/null || true)"
+  artifact_count=0
+  artifact_bytes=0
+  if [ -n "$artifact_info" ]; then
+    while IFS=$'\t' read -r artifact_id artifact_size; do
+      [ -n "${artifact_id:-}" ] || continue
+      artifact_size="$(safe_int "$artifact_size")"
+      artifact_count=$((artifact_count + 1))
+      artifact_bytes=$((artifact_bytes + artifact_size))
+    done <<< "$artifact_info"
+  fi
+  TOTAL_ARTIFACTS=$((TOTAL_ARTIFACTS + artifact_count))
+  TOTAL_ARTIFACT_BYTES=$((TOTAL_ARTIFACT_BYTES + artifact_bytes))
+
+  cache_info="$(gh api "repos/$repo/actions/caches" --paginate --jq '.actions_caches[]? | "\(.id)\t\(.size_in_bytes)"' 2>/dev/null || true)"
+  cache_count=0
+  cache_bytes=0
+  if [ -n "$cache_info" ]; then
+    while IFS=$'\t' read -r cache_id cache_size; do
+      [ -n "${cache_id:-}" ] || continue
+      cache_size="$(safe_int "$cache_size")"
+      cache_count=$((cache_count + 1))
+      cache_bytes=$((cache_bytes + cache_size))
+    done <<< "$cache_info"
+  fi
+  TOTAL_CACHES=$((TOTAL_CACHES + cache_count))
+  TOTAL_CACHE_BYTES=$((TOTAL_CACHE_BYTES + cache_bytes))
+
+  gitattributes="$(gh api "repos/$repo/contents/.gitattributes" --jq '.content' 2>/dev/null | base64 -d 2>/dev/null || true)"
+  lfs_status="no root .gitattributes LFS rule found"
+  if printf '%s\n' "$gitattributes" | grep -q 'filter=lfs'; then
+    lfs_status="possible LFS tracking in root .gitattributes"
+    LFS_REPOS+=("$repo")
+  fi
+
+  echo "Actions enabled: $actions_enabled"
+  echo "Workflow files:  $workflows"
+  echo "Workflow runs:   $runs"
+  echo "Artifacts:       $artifact_count ($(human_bytes "$artifact_bytes"))"
+  echo "Caches:          $cache_count ($(human_bytes "$cache_bytes"))"
+  echo "Git LFS:         $lfs_status"
+done
+
+echo
+echo "=== Account-level audit ==="
+echo
+echo "Codespaces:"
+CODESPACES="$(gh codespace list --json name,repository,state,billableOwner --jq '.[]? | "\(.name)\trepo=\(.repository)\tstate=\(.state)\tbillableOwner=\(.billableOwner)"' 2>/dev/null || true)"
+if [ -z "$CODESPACES" ]; then echo "  none"; else printf '%s\n' "$CODESPACES" | sed 's/^/  /'; fi
+
+echo
+echo "GitHub Packages:"
+for ptype in container npm maven nuget rubygems; do
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    if printf '%s\n' "$row" | grep -q '^__ERROR__ '; then
+      PACKAGE_UNREADABLE=$((PACKAGE_UNREADABLE + 1))
+      echo "  ${row#__ERROR__ }"
+    else
+      PACKAGE_ROWS+=("$row")
+      echo "  $row"
+    fi
+  done < <(list_packages_for_type "$ptype")
+done
+[ "${#PACKAGE_ROWS[@]}" -eq 0 ] && [ "$PACKAGE_UNREADABLE" -eq 0 ] && echo "  none"
+
+if [ "$PACKAGE_UNREADABLE" -gt 0 ]; then
+  echo
+  echo "  Package audit incomplete. To audit GitHub Packages for real:"
+  echo "    gh auth refresh -h github.com -s read:packages"
+  echo
+  echo "  To delete GitHub Packages:"
+  echo "    gh auth refresh -h github.com -s read:packages,delete:packages"
+fi
+
+echo
+echo "=== Summary ==="
+echo "Repos with Actions enabled: $TOTAL_ACTIONS_ENABLED"
+echo "Total workflow files:       $TOTAL_WORKFLOWS"
+echo "Total workflow runs/logs:   $TOTAL_RUNS"
+echo "Total artifacts:            $TOTAL_ARTIFACTS ($(human_bytes "$TOTAL_ARTIFACT_BYTES"))"
+echo "Total caches:               $TOTAL_CACHES ($(human_bytes "$TOTAL_CACHE_BYTES"))"
+echo "Possible LFS repos:         ${#LFS_REPOS[@]}"
+if [ "${#PACKAGE_ROWS[@]}" -eq 0 ]; then
+  if [ "$PACKAGE_UNREADABLE" -gt 0 ]; then
+    echo "GitHub Packages:            0 readable; $PACKAGE_UNREADABLE package type(s) unreadable"
+  else
+    echo "GitHub Packages:            0"
+  fi
+else
+  echo "GitHub Packages:            ${#PACKAGE_ROWS[@]}"
+fi
+
+if [ "${#LFS_REPOS[@]}" -gt 0 ]; then
+  echo
+  echo "Possible LFS repos:"
+  printf '  %s\n' "${LFS_REPOS[@]}"
+  echo "This script does not purge LFS, because that may require changing tracked files or rewriting history."
+fi
+
+if [ "$MODE" != "apply" ]; then
+  echo
+  echo "Audit only. No changes made."
+  exit 0
+fi
+
+echo
+echo "=== Apply cleanup ==="
+echo "This does not delete repositories, branches, tags, commits, issues, pull requests, or source files."
+echo
+
+DO_DISABLE_ACTIONS=0
+DO_RETENTION=0
+DO_CANCEL_RUNS=0
+DO_DELETE_ARTIFACTS=0
+DO_DELETE_CACHES=0
+DO_DELETE_RUNS=0
+DO_DELETE_CODESPACES=0
+DO_DELETE_PACKAGES=0
+
+confirm "Disable GitHub Actions at repository level for all repos?" && DO_DISABLE_ACTIONS=1
+confirm "Set Actions artifact/log retention to 1 day for all repos?" && DO_RETENTION=1
+confirm "Cancel queued/running/waiting Actions runs?" && DO_CANCEL_RUNS=1
+confirm "Delete all Actions artifacts?" && DO_DELETE_ARTIFACTS=1
+confirm "Delete all Actions caches?" && DO_DELETE_CACHES=1
+confirm "Delete workflow run history/logs? This removes CI history, not code." && DO_DELETE_RUNS=1
+confirm "Delete all Codespaces? This removes GitHub cloud dev environments, not repos." && DO_DELETE_CODESPACES=1
+
+if [ "${#PACKAGE_ROWS[@]}" -gt 0 ]; then
+  echo
+  echo "GitHub Packages were found. Deleting packages removes published packages/images, not source repos."
+  if [ "$ALLOW_PACKAGE_DELETE" -eq 1 ]; then
+    confirm_manual "Delete all real GitHub Packages listed above? This prompt is never auto-yes." && DO_DELETE_PACKAGES=1
+  else
+    echo "Package deletion is locked. Re-run with --allow-package-delete after granting:"
+    echo "  gh auth refresh -h github.com -s read:packages,delete:packages"
+  fi
+elif [ "$PACKAGE_UNREADABLE" -gt 0 ]; then
+  echo
+  echo "Skipping package deletion because packages were unreadable with current gh token."
+fi
+
+for repo in "${REPOS[@]}"; do
+  echo
+  echo "--- Cleaning $repo ---"
+
+  if [ "$DO_CANCEL_RUNS" -eq 1 ]; then
+    echo "Cancelling active runs..."
+    for status in queued in_progress waiting requested pending; do
+      gh run list -R "$repo" --status "$status" --limit 100 --json databaseId --jq '.[].databaseId' 2>/dev/null |
+      while read -r run_id; do
+        [ -n "$run_id" ] || continue
+        echo "  cancel run $run_id"
+        gh run cancel "$run_id" -R "$repo" >/dev/null 2>&1 || true
+      done
+    done
+  fi
+
+  if [ "$DO_DISABLE_ACTIONS" -eq 1 ]; then
+    echo "Disabling Actions..."
+    gh api -X PUT "repos/$repo/actions/permissions" -F enabled=false >/dev/null 2>&1 || true
+  fi
+
+  if [ "$DO_RETENTION" -eq 1 ]; then
+    echo "Setting retention to 1 day..."
+    gh api -X PUT "repos/$repo/actions/permissions/artifact-and-log-retention" -F days=1 >/dev/null 2>&1 || true
+  fi
+
+  if [ "$DO_DELETE_ARTIFACTS" -eq 1 ]; then
+    echo "Deleting artifacts..."
+    gh api "repos/$repo/actions/artifacts" --paginate --jq '.artifacts[]?.id' 2>/dev/null |
+    while read -r artifact_id; do
+      [ -n "$artifact_id" ] || continue
+      echo "  delete artifact $artifact_id"
+      gh api -X DELETE "repos/$repo/actions/artifacts/$artifact_id" >/dev/null 2>&1 || true
+    done
+  fi
+
+  if [ "$DO_DELETE_CACHES" -eq 1 ]; then
+    echo "Deleting caches..."
+    gh api "repos/$repo/actions/caches" --paginate --jq '.actions_caches[]?.id' 2>/dev/null |
+    while read -r cache_id; do
+      [ -n "$cache_id" ] || continue
+      echo "  delete cache $cache_id"
+      gh api -X DELETE "repos/$repo/actions/caches/$cache_id" >/dev/null 2>&1 || true
+    done
+  fi
+
+  if [ "$DO_DELETE_RUNS" -eq 1 ]; then
+    echo "Deleting workflow run history/logs..."
+    gh run list -R "$repo" --limit 1000 --json databaseId --jq '.[].databaseId' 2>/dev/null |
+    while read -r run_id; do
+      [ -n "$run_id" ] || continue
+      echo "  delete run/log history $run_id"
+      gh api -X DELETE "repos/$repo/actions/runs/$run_id" >/dev/null 2>&1 || true
+    done
+  fi
+
+  echo "Done: $repo"
+done
+
+if [ "$DO_DELETE_CODESPACES" -eq 1 ]; then
+  echo
+  echo "--- Deleting Codespaces ---"
+  gh codespace list --json name --jq '.[].name' 2>/dev/null |
+  while read -r cs_name; do
+    [ -n "$cs_name" ] || continue
+    echo "Deleting codespace: $cs_name"
+    gh api -X DELETE "/user/codespaces/$cs_name" >/dev/null 2>&1 || true
+  done
+fi
+
+if [ "$DO_DELETE_PACKAGES" -eq 1 ]; then
+  echo
+  echo "--- Deleting GitHub Packages ---"
+  for row in "${PACKAGE_ROWS[@]}"; do
+    IFS=$'\t' read -r ptype pname visibility html_url <<< "$row"
+    [ -n "${ptype:-}" ] || continue
+    [ -n "${pname:-}" ] || continue
+    enc_name="$(urlencode "$pname")"
+    echo "Deleting package: type=$ptype name=$pname visibility=$visibility"
+    if [ "$OWNER_TYPE" = "Organization" ]; then
+      gh api -X DELETE "/orgs/$OWNER/packages/$ptype/$enc_name" >/dev/null 2>&1 || true
+    elif [ "$OWNER" = "$AUTH_USER" ]; then
+      gh api -X DELETE "/user/packages/$ptype/$enc_name" >/dev/null 2>&1 || true
+    else
+      echo "  skip: package deletion for another user namespace requires auth as that user"
+    fi
+  done
+fi
+
+echo
+echo "Cleanup complete. Recommended final audit:"
+echo "  github-free-only-killswitch --owner $OWNER --audit"
